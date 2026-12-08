@@ -1,9 +1,70 @@
+
 #!/bin/sh
 
 echo "SERVER_PORT=$SERVER_PORT"
 
-wget -q -O /tmp/baihu.tar.gz \
-  "https://github.com/engigu/baihu-panel/releases/download/v1.7.0/baihu-linux-amd64.tar.gz"
+# Download Baihu using Node.js instead of wget
+node <<'NODE'
+const https = require('https');
+const fs = require('fs');
+
+const url = 'https://github.com/engigu/baihu-panel/releases/download/v1.7.0/baihu-linux-amd64.tar.gz';
+const output = '/tmp/baihu.tar.gz';
+
+function download(url, redirects = 0) {
+    if (redirects > 10) {
+        console.error('Too many redirects');
+        process.exit(1);
+    }
+
+    https.get(url, res => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode)) {
+            res.resume();
+            if (!res.headers.location) {
+                console.error('Redirect location missing');
+                process.exit(1);
+            }
+            return download(new URL(res.headers.location, url).href, redirects + 1);
+        }
+
+        if (res.statusCode !== 200) {
+            console.error('Download failed, HTTP:', res.statusCode);
+            res.resume();
+            process.exit(1);
+        }
+
+        const file = fs.createWriteStream(output);
+        res.pipe(file);
+
+        file.on('finish', () => {
+            file.close(() => {
+                console.log('Baihu download completed.');
+            });
+        });
+
+        file.on('error', err => {
+            console.error('File write error:', err);
+            process.exit(1);
+        });
+
+        res.on('error', err => {
+            console.error('Download error:', err);
+            process.exit(1);
+        });
+
+    }).on('error', err => {
+        console.error('HTTPS error:', err);
+        process.exit(1);
+    });
+}
+
+download(url);
+NODE
+
+if [ ! -s /tmp/baihu.tar.gz ]; then
+    echo "ERROR: Baihu download failed"
+    exit 1
+fi
 
 tar -xzf /tmp/baihu.tar.gz
 rm -f /tmp/baihu.tar.gz
@@ -15,9 +76,6 @@ export BH_SERVER_PORT="${PORT:-3000}"
 
 echo "Starting Baihu on port: $BH_SERVER_PORT"
 
-
-
-
 # Start Baihu and save all startup logs
 ./baihu-linux-amd64 server > /tmp/baihu-out.log 2>&1 &
 BAIHU_PID=$!
@@ -27,10 +85,20 @@ echo "Waiting for Baihu..."
 # Wait for HTTP service
 i=0
 while true; do
-    HTTP_STATUS=$(curl -sS -o /dev/null -w '%{http_code}' \
-      "http://127.0.0.1:${BH_SERVER_PORT}/" 2>/dev/null || true)
+    HTTP_STATUS=$(node -e '
+const http = require("http");
+const req = http.get("http://127.0.0.1:" + process.env.BH_SERVER_PORT + "/", res => {
+    console.log(res.statusCode);
+    res.resume();
+});
+req.setTimeout(2000, () => {
+    req.destroy();
+    process.exit(1);
+});
+req.on("error", () => process.exit(1));
+' 2>/dev/null || true)
 
-    if [ -n "$HTTP_STATUS" ] && [ "$HTTP_STATUS" != "000" ]; then
+    if [ -n "$HTTP_STATUS" ]; then
         break
     fi
 
@@ -58,16 +126,44 @@ DEFAULT_PASSWORD=$(tail -n 100 /tmp/baihu-out.log \
     | tail -n 1 || true)
 
 if [ -z "$DEFAULT_PASSWORD" ]; then
+
     echo "ERROR: Initial password not found in startup logs"
 else
     echo "Initial admin password found."
 
+
     # Login with initial password
-    curl -sS -c /tmp/baihu-cookies.txt \
-      -o /tmp/baihu-login-response.txt \
-      "http://127.0.0.1:${BH_SERVER_PORT}/api/v1/auth/login" \
-      -H 'content-type: application/json' \
-      --data-raw "{\"username\":\"admin\",\"password\":\"$DEFAULT_PASSWORD\"}"
+    DEFAULT_PASSWORD="$DEFAULT_PASSWORD" node -e '
+const http = require("http");
+const fs = require("fs");
+
+const data = JSON.stringify({
+    username: "admin",
+    password: process.env.DEFAULT_PASSWORD
+});
+
+const req = http.request({
+    hostname: "127.0.0.1",
+    port: process.env.BH_SERVER_PORT,
+    path: "/api/v1/auth/login",
+    method: "POST",
+    headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(data)
+    }
+}, res => {
+    const cookies = res.headers["set-cookie"] || [];
+    fs.writeFileSync("/tmp/baihu-cookies.txt", cookies.join("\n"));
+    console.log("Login HTTP status:", res.statusCode);
+    res.resume();
+});
+
+req.on("error", err => {
+    console.error(err);
+    process.exitCode = 1;
+});
+req.end(data);
+'
 
     # Verify login cookie
     if grep -q 'BHToken' /tmp/baihu-cookies.txt; then
@@ -77,15 +173,48 @@ else
 
         # Change admin password
         RESET_RESPONSE=$(
-          curl -sS -b /tmp/baihu-cookies.txt \
-            "http://127.0.0.1:${BH_SERVER_PORT}/api/v1/settings/password" \
-            -H 'content-type: application/json' \
-            --data-raw "{\"old_password\":\"$DEFAULT_PASSWORD\",\"new_password\":\"$BAIHU_ADMIN_PASSWORD\"}" \
-            -w '\n%{http_code}'
+          DEFAULT_PASSWORD="$DEFAULT_PASSWORD" \
+          BAIHU_ADMIN_PASSWORD="$BAIHU_ADMIN_PASSWORD" \
+          node -e '
+const http = require("http");
+
+const data = JSON.stringify({
+    old_password: process.env.DEFAULT_PASSWORD,
+    new_password: process.env.BAIHU_ADMIN_PASSWORD
+});
+
+const cookie = require("fs").readFileSync("/tmp/baihu-cookies.txt", "utf8")
+    .split("\n").find(x => x.startsWith("BHToken=")) || "";
+
+const req = http.request({
+    hostname: "127.0.0.1",
+    port: process.env.BH_SERVER_PORT,
+    path: "/api/v1/settings/password",
+    method: "POST",
+    headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(data),
+        "Cookie": cookie
+    }
+}, res => {
+    let body = "";
+    res.on("data", chunk => body += chunk);
+    res.on("end", () => {
+        console.log(body);
+        console.log("HTTP_STATUS:" + res.statusCode);
+    });
+});
+
+req.on("error", err => {
+    console.error(err);
+    process.exit(1);
+});
+req.end(data);
+'
         )
 
-        HTTP_CODE=$(printf '%s\n' "$RESET_RESPONSE" | tail -n 1)
-        RESPONSE_BODY=$(printf '%s\n' "$RESET_RESPONSE" | sed '$d')
+        HTTP_CODE=$(printf '%s\n' "$RESET_RESPONSE" | grep 'HTTP_STATUS:' | sed 's/HTTP_STATUS://')
+        RESPONSE_BODY=$(printf '%s\n' "$RESET_RESPONSE" | grep -v 'HTTP_STATUS:')
 
         if [ "$HTTP_CODE" = "200" ]; then
             echo "SUCCESS: Admin password reset completed."
