@@ -238,6 +238,24 @@ rm -rf "$RCLONE_ZIP" "$RCLONE_DIR"
 echo "Rclone installed successfully."
 rclone version
 
+
+# ==========================================
+# Check jq
+# ==========================================
+
+echo "======================================"
+echo "Checking jq..."
+echo "======================================"
+
+if command -v jq >/dev/null 2>&1; then
+    echo "jq is installed:"
+    jq --version
+else
+    echo "ERROR: jq is not installed!"
+    exit 1
+fi
+
+
 # ==========================================
 # 3. Configure CA certificates for Koofr
 # ==========================================
