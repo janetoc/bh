@@ -239,21 +239,87 @@ echo "Rclone installed successfully."
 rclone version
 
 
+
 # ==========================================
-# Check jq
+# Download and install jq
 # ==========================================
 
 echo "======================================"
-echo "Checking jq..."
+echo "Downloading jq..."
 echo "======================================"
 
-if command -v jq >/dev/null 2>&1; then
-    echo "jq is installed:"
-    jq --version
-else
-    echo "ERROR: jq is not installed!"
+mkdir -p "$HOME/.local/bin"
+
+node <<'NODE'
+const https = require('https');
+const fs = require('fs');
+
+const url = 'https://github.com/jqlang/jq/releases/latest/download/jq-linux-amd64';
+const output = '/tmp/jq';
+
+function download(url, redirects = 0) {
+    if (redirects > 10) {
+        console.error('jq: too many redirects');
+        process.exit(1);
+    }
+
+    https.get(url, res => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode)) {
+            res.resume();
+            if (!res.headers.location) {
+                console.error('jq: redirect location missing');
+                process.exit(1);
+            }
+            return download(new URL(res.headers.location, url).href, redirects + 1);
+        }
+
+        if (res.statusCode !== 200) {
+            console.error('jq download failed, HTTP:', res.statusCode);
+            res.resume();
+            process.exit(1);
+        }
+
+        const file = fs.createWriteStream(output);
+        res.pipe(file);
+
+        file.on('finish', () => {
+            file.close(() => {
+                console.log('jq download completed.');
+            });
+        });
+
+        file.on('error', err => {
+            console.error('jq write error:', err);
+            process.exit(1);
+        });
+
+        res.on('error', err => {
+            console.error('jq download error:', err);
+            process.exit(1);
+        });
+    }).on('error', err => {
+        console.error('jq HTTPS error:', err);
+        process.exit(1);
+    });
+}
+
+download(url);
+NODE
+
+if [ ! -s /tmp/jq ]; then
+    echo "ERROR: jq download failed"
     exit 1
 fi
+
+cp /tmp/jq "$HOME/.local/bin/jq"
+chmod +x "$HOME/.local/bin/jq"
+rm -f /tmp/jq
+
+export PATH="$HOME/.local/bin:$PATH"
+
+echo "jq installed successfully."
+jq --version
+
 
 
 # ==========================================
