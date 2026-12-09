@@ -71,8 +71,108 @@ rm -f /tmp/baihu.tar.gz
 
 chmod +x baihu-linux-amd64
 
+
+# ==========================================
+# Download and install Rclone
+# ==========================================
+
+echo "======================================"
+echo "Downloading Rclone..."
+echo "======================================"
+
+RCLONE_URL="https://downloads.rclone.org/rclone-current-linux-amd64.zip"
+RCLONE_ZIP="/tmp/rclone.zip"
+RCLONE_DIR="/tmp/rclone-extract"
+
+node <<'NODE'
+const https = require('https');
+const fs = require('fs');
+
+const url = 'https://downloads.rclone.org/rclone-current-linux-amd64.zip';
+const output = '/tmp/rclone.zip';
+
+function download(url, redirects = 0) {
+    if (redirects > 10) {
+        console.error('Rclone: too many redirects');
+        process.exit(1);
+    }
+
+    https.get(url, res => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode)) {
+            res.resume();
+            if (!res.headers.location) {
+                console.error('Rclone: redirect location missing');
+                process.exit(1);
+            }
+            return download(new URL(res.headers.location, url).href, redirects + 1);
+        }
+
+        if (res.statusCode !== 200) {
+            console.error('Rclone download failed, HTTP:', res.statusCode);
+            res.resume();
+            process.exit(1);
+        }
+
+        const file = fs.createWriteStream(output);
+        res.pipe(file);
+
+        file.on('finish', () => {
+            file.close(() => console.log('Rclone download completed.'));
+        });
+
+        file.on('error', err => {
+            console.error('Rclone file write error:', err);
+            process.exit(1);
+        });
+
+        res.on('error', err => {
+            console.error('Rclone download error:', err);
+            process.exit(1);
+        });
+    }).on('error', err => {
+        console.error('Rclone HTTPS error:', err);
+        process.exit(1);
+    });
+}
+
+download(url);
+NODE
+
+if [ ! -s "$RCLONE_ZIP" ]; then
+    echo "ERROR: Rclone download failed"
+    exit 1
+fi
+
+if ! command -v unzip >/dev/null 2>&1; then
+    echo "ERROR: unzip is not installed"
+    exit 1
+fi
+
+mkdir -p "$RCLONE_DIR" "$HOME/.local/bin"
+
+unzip -oq "$RCLONE_ZIP" -d "$RCLONE_DIR"
+
+RCLONE_BIN=$(find "$RCLONE_DIR" -type f -name rclone | head -n 1)
+
+if [ -z "$RCLONE_BIN" ]; then
+    echo "ERROR: Rclone binary not found"
+    exit 1
+fi
+
+cp "$RCLONE_BIN" "$HOME/.local/bin/rclone"
+chmod +x "$HOME/.local/bin/rclone"
+
+export PATH="$HOME/.local/bin:$PATH"
+
+rm -rf "$RCLONE_ZIP" "$RCLONE_DIR"
+
+echo "Rclone installed successfully."
+rclone version
+
+
+
 export BH_SERVER_HOST=0.0.0.0
-export BH_SERVER_PORT="${PORT:-3000}"
+export BH_SERVER_PORT="${SERVER_PORT:-${PORT:-3000}}"
 
 echo "Starting Baihu on port: $BH_SERVER_PORT"
 
@@ -228,6 +328,123 @@ req.end(data);
         echo "ERROR: Admin login failed."
     fi
 fi
+
+
+
+# ==========================================
+# Rclone configuration and automatic restore
+# ==========================================
+
+echo "======================================"
+echo "Configuring Rclone..."
+echo "======================================"
+
+if [ -n "$RCLONE_CONF" ]; then
+
+    mkdir -p "$HOME/.config/rclone"
+
+    # Automatically detect Rclone configuration format
+    if printf '%s' "$RCLONE_CONF" | grep -qE '^[[:space:]]*\['; then
+        printf '%s\n' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
+        echo "Detected original Rclone configuration"
+    else
+        printf '%s' "$RCLONE_CONF" | base64 -d > "$HOME/.config/rclone/rclone.conf"
+
+        if [ $? -ne 0 ]; then
+            echo "ERROR: Rclone configuration decode failed"
+        fi
+
+        echo "Detected Base64 Rclone configuration"
+    fi
+
+    if [ -s "$HOME/.config/rclone/rclone.conf" ]; then
+
+        echo "Checking remote backup..."
+
+        OUTPUT=$(rclone lsf --files-only --format "tp" --separator "|" "$REMOTE_FOLDER" 2>&1)
+        EXIT_CODE=$?
+
+        if [ "$EXIT_CODE" -eq 0 ]; then
+
+            if [ -z "$OUTPUT" ]; then
+
+                echo "No backup found. First installation."
+
+            else
+
+                echo "Remote backup found."
+
+                # Get latest backup by modification time
+                latest_entry=$(printf '%s\n' "$OUTPUT" | sort | tail -n 1)
+                latest_file=${latest_entry#*|}
+
+                if [ -z "$latest_file" ] || [ "$latest_file" = "$latest_entry" ]; then
+                    echo "ERROR: Cannot identify latest backup"
+                else
+
+                    echo "Latest backup: $latest_file"
+
+                    mkdir -p /tmp/baihu-backup
+
+                    RESTORE_FILE="/tmp/baihu-backup/backup.zip"
+
+                    echo "Downloading latest backup..."
+
+                    if rclone copyto "$REMOTE_FOLDER/$latest_file" "$RESTORE_FILE"; then
+
+                        if [ -s "$RESTORE_FILE" ]; then
+
+                            echo "Backup downloaded successfully."
+                            echo "Restoring Baihu data..."
+
+                            if ./baihu-linux-amd64 restore "$RESTORE_FILE"; then
+
+                                echo "Baihu restore completed."
+
+                                # Restart Baihu after restoration
+                                echo "Restarting Baihu..."
+
+                                kill "$BAIHU_PID" 2>/dev/null || true
+                                wait "$BAIHU_PID" 2>/dev/null || true
+
+                                ./baihu-linux-amd64 server > /tmp/baihu-out.log 2>&1 &
+                                BAIHU_PID=$!
+
+                                echo "Baihu restarted successfully."
+
+                            else
+                                echo "ERROR: Baihu restore failed."
+                            fi
+
+                        else
+                            echo "ERROR: Downloaded backup is empty."
+                        fi
+
+                    else
+                        echo "ERROR: Rclone backup download failed."
+                    fi
+
+                    rm -rf /tmp/baihu-backup
+
+                fi
+            fi
+
+        else
+            echo "ERROR: Cannot access remote backup folder."
+            echo "$OUTPUT"
+        fi
+
+    else
+        echo "ERROR: Rclone configuration is empty or invalid."
+    fi
+
+else
+    echo "No Rclone configuration found. Skipping restore."
+fi
+
+echo "Rclone restore process completed."
+
+
 
 # Keep Baihu running
 wait "$BAIHU_PID"
