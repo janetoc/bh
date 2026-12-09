@@ -238,10 +238,6 @@ echo "Rclone installed successfully."
 rclone version
 
 
-if [ -z "$RCLONE_BIN" ]; then
-    echo "ERROR: Rclone binary not found"
-    exit 1
-fi
 
 cp "$RCLONE_BIN" "$HOME/.local/bin/rclone"
 chmod +x "$HOME/.local/bin/rclone"
