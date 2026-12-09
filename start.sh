@@ -3,7 +3,10 @@
 
 echo "SERVER_PORT=$SERVER_PORT"
 
-# Download Baihu using Node.js instead of wget
+# ==========================================
+# 1. Download Baihu
+# ==========================================
+
 node <<'NODE'
 const https = require('https');
 const fs = require('fs');
@@ -71,16 +74,14 @@ rm -f /tmp/baihu.tar.gz
 
 chmod +x baihu-linux-amd64
 
-
 # ==========================================
-# Download and install Rclone
+# 2. Download and install Rclone
 # ==========================================
 
 echo "======================================"
 echo "Downloading Rclone..."
 echo "======================================"
 
-RCLONE_URL="https://downloads.rclone.org/rclone-current-linux-amd64.zip"
 RCLONE_ZIP="/tmp/rclone.zip"
 RCLONE_DIR="/tmp/rclone-extract"
 
@@ -143,10 +144,10 @@ if [ ! -s "$RCLONE_ZIP" ]; then
     exit 1
 fi
 
-
 mkdir -p "$RCLONE_DIR" "$HOME/.local/bin"
 
-# Extract Rclone using Node.js (no unzip required)
+# Extract Rclone using Node.js, without unzip
+
 node <<'NODE'
 const fs = require('fs');
 const zlib = require('zlib');
@@ -156,7 +157,6 @@ const output = '/tmp/rclone-extract/rclone';
 
 let eocd = -1;
 
-// Find ZIP End Of Central Directory
 for (let i = zip.length - 22; i >= Math.max(0, zip.length - 65557); i--) {
     if (zip.readUInt32LE(i) === 0x06054b50) {
         eocd = i;
@@ -209,6 +209,7 @@ for (let i = 0; i < count; i++) {
 
         fs.mkdirSync('/tmp/rclone-extract', { recursive: true });
         fs.writeFileSync(output, binary);
+
         extracted = true;
         console.log('Rclone binary extracted successfully.');
         break;
@@ -237,33 +238,92 @@ rm -rf "$RCLONE_ZIP" "$RCLONE_DIR"
 echo "Rclone installed successfully."
 rclone version
 
+# ==========================================
+# 3. Configure CA certificates for Koofr
+# ==========================================
 
+echo "Installing CA certificate bundle..."
 
-cp "$RCLONE_BIN" "$HOME/.local/bin/rclone"
-chmod +x "$HOME/.local/bin/rclone"
+node <<'NODE'
+const https = require('https');
+const fs = require('fs');
 
-export PATH="$HOME/.local/bin:$PATH"
+const url = 'https://curl.se/ca/cacert.pem';
+const output = '/tmp/cacert.pem';
 
-rm -rf "$RCLONE_ZIP" "$RCLONE_DIR"
+function download(url, redirects = 0) {
+    if (redirects > 10) {
+        console.error('Too many CA download redirects');
+        process.exit(1);
+    }
 
-echo "Rclone installed successfully."
-rclone version
+    https.get(url, res => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode)) {
+            res.resume();
+            if (!res.headers.location) {
+                console.error('CA redirect location missing');
+                process.exit(1);
+            }
+            return download(new URL(res.headers.location, url).href, redirects + 1);
+        }
 
+        if (res.statusCode !== 200) {
+            console.error('CA download failed:', res.statusCode);
+            res.resume();
+            process.exit(1);
+        }
 
+        const file = fs.createWriteStream(output);
+        res.pipe(file);
+
+        file.on('finish', () => {
+            file.close(() => {
+                if (!fs.readFileSync(output, 'utf8').includes('BEGIN CERTIFICATE')) {
+                    console.error('Invalid CA certificate bundle');
+                    process.exit(1);
+                }
+                console.log('CA certificate bundle downloaded.');
+            });
+        });
+
+        file.on('error', err => {
+            console.error('CA file write error:', err);
+            process.exit(1);
+        });
+    }).on('error', err => {
+        console.error('CA HTTPS error:', err);
+        process.exit(1);
+    });
+}
+
+download(url);
+NODE
+
+if [ ! -s /tmp/cacert.pem ]; then
+    echo "ERROR: CA certificate download failed"
+    exit 1
+fi
+
+export SSL_CERT_FILE=/tmp/cacert.pem
+
+echo "CA certificates configured."
+
+# ==========================================
+# 4. Start Baihu
+# ==========================================
 
 export BH_SERVER_HOST=0.0.0.0
-export BH_SERVER_PORT="${SERVER_PORT:-${PORT:-3000}}"
+export BH_SERVER_PORT="${PORT:-3000}"
 
 echo "Starting Baihu on port: $BH_SERVER_PORT"
 
-# Start Baihu and save all startup logs
 ./baihu-linux-amd64 server > /tmp/baihu-out.log 2>&1 &
 BAIHU_PID=$!
 
 echo "Waiting for Baihu..."
 
-# Wait for HTTP service
 i=0
+
 while true; do
     HTTP_STATUS=$(node -e '
 const http = require("http");
@@ -288,6 +348,7 @@ req.on("error", () => process.exit(1));
     fi
 
     i=$((i + 1))
+
     if [ "$i" -ge 60 ]; then
         echo "ERROR: Baihu startup timeout"
         exit 1
@@ -298,7 +359,10 @@ done
 
 sleep 2
 
-# Extract initial admin password from startup logs
+# ==========================================
+# 5. Extract initial admin password
+# ==========================================
+
 echo "Extracting initial admin password..."
 
 DEFAULT_PASSWORD=$(tail -n 100 /tmp/baihu-out.log \
@@ -308,11 +372,13 @@ DEFAULT_PASSWORD=$(tail -n 100 /tmp/baihu-out.log \
 if [ -z "$DEFAULT_PASSWORD" ]; then
 
     echo "ERROR: Initial password not found in startup logs"
+
 else
+
     echo "Initial admin password found."
 
-
     # Login with initial password
+
     DEFAULT_PASSWORD="$DEFAULT_PASSWORD" node -e '
 const http = require("http");
 const fs = require("fs");
@@ -342,16 +408,19 @@ req.on("error", err => {
     console.error(err);
     process.exitCode = 1;
 });
+
 req.end(data);
 '
 
     # Verify login cookie
+
     if grep -q 'BHToken' /tmp/baihu-cookies.txt; then
 
         echo "Admin login successful."
         echo "Resetting admin password..."
 
         # Change admin password
+
         RESET_RESPONSE=$(
           DEFAULT_PASSWORD="$DEFAULT_PASSWORD" \
           BAIHU_ADMIN_PASSWORD="$BAIHU_ADMIN_PASSWORD" \
@@ -389,6 +458,7 @@ req.on("error", err => {
     console.error(err);
     process.exit(1);
 });
+
 req.end(data);
 '
         )
@@ -409,10 +479,8 @@ req.end(data);
     fi
 fi
 
-
-
 # ==========================================
-# Rclone configuration and automatic restore
+# 6. Rclone configuration and restore
 # ==========================================
 
 echo "======================================"
@@ -423,7 +491,6 @@ if [ -n "$RCLONE_CONF" ]; then
 
     mkdir -p "$HOME/.config/rclone"
 
-    # Automatically detect Rclone configuration format
     if printf '%s' "$RCLONE_CONF" | grep -qE '^[[:space:]]*\['; then
         printf '%s\n' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
         echo "Detected original Rclone configuration"
@@ -437,94 +504,109 @@ if [ -n "$RCLONE_CONF" ]; then
         echo "Detected Base64 Rclone configuration"
     fi
 
-    if [ -s "$HOME/.config/rclone/rclone.conf" ]; then
+    echo "Checking remote backup..."
 
-        echo "Checking remote backup..."
+    OUTPUT=$(rclone ls "$REMOTE_FOLDER" 2>&1)
+    EXIT_CODE=$?
 
-        OUTPUT=$(rclone lsf --files-only --format "tp" --separator "|" "$REMOTE_FOLDER" 2>&1)
-        EXIT_CODE=$?
+    if [ "$EXIT_CODE" -eq 0 ]; then
 
-        if [ "$EXIT_CODE" -eq 0 ]; then
+        if [ -z "$OUTPUT" ]; then
 
-            if [ -z "$OUTPUT" ]; then
+            echo "初次安装"
 
-                echo "No backup found. First installation."
+        else
+
+            echo "Remote backup found."
+
+            mkdir -p /app/backup_tmp
+
+            # Find latest backup file using original jq logic
+
+            latest_file=$(rclone lsjson "$REMOTE_FOLDER" | jq -r 'sort_by(.ModTime) | last | .Path')
+
+            if [ -z "$latest_file" ] || [ "$latest_file" = "null" ]; then
+
+                echo "ERROR: Cannot find latest backup file."
 
             else
 
-                echo "Remote backup found."
+                echo "Latest backup: $latest_file"
 
-                # Get latest backup by modification time
-                latest_entry=$(printf '%s\n' "$OUTPUT" | sort | tail -n 1)
-                latest_file=${latest_entry#*|}
+                # Download backup using original Rclone logic
 
-                if [ -z "$latest_file" ] || [ "$latest_file" = "$latest_entry" ]; then
-                    echo "ERROR: Cannot identify latest backup"
-                else
+                if rclone copy "$REMOTE_FOLDER/$latest_file" /app/backup_tmp; then
 
-                    echo "Latest backup: $latest_file"
+                    RESTORE_FILE="/app/backup_tmp/$latest_file"
 
-                    mkdir -p /tmp/baihu-backup
+                    if [ -s "$RESTORE_FILE" ]; then
 
-                    RESTORE_FILE="/tmp/baihu-backup/backup.zip"
+                        echo "Backup downloaded successfully."
+                        echo "Restoring Baihu data..."
 
-                    echo "Downloading latest backup..."
+                        if ./baihu-linux-amd64 restore "$RESTORE_FILE"; then
 
-                    if rclone copyto "$REMOTE_FOLDER/$latest_file" "$RESTORE_FILE"; then
+                            echo "Baihu restore completed."
 
-                        if [ -s "$RESTORE_FILE" ]; then
+                            # Restart Baihu without PM2
 
-                            echo "Backup downloaded successfully."
-                            echo "Restoring Baihu data..."
+                            echo "Restarting Baihu..."
 
-                            if ./baihu-linux-amd64 restore "$RESTORE_FILE"; then
+                            kill "$BAIHU_PID" 2>/dev/null || true
+                            wait "$BAIHU_PID" 2>/dev/null || true
 
-                                echo "Baihu restore completed."
+                            ./baihu-linux-amd64 server > /tmp/baihu-out.log 2>&1 &
+                            BAIHU_PID=$!
 
-                                # Restart Baihu after restoration
-                                echo "Restarting Baihu..."
-
-                                kill "$BAIHU_PID" 2>/dev/null || true
-                                wait "$BAIHU_PID" 2>/dev/null || true
-
-                                ./baihu-linux-amd64 server > /tmp/baihu-out.log 2>&1 &
-                                BAIHU_PID=$!
-
-                                echo "Baihu restarted successfully."
-
-                            else
-                                echo "ERROR: Baihu restore failed."
-                            fi
+                            echo "Baihu restarted successfully."
 
                         else
-                            echo "ERROR: Downloaded backup is empty."
+
+                            echo "ERROR: Baihu restore failed."
+
                         fi
 
                     else
-                        echo "ERROR: Rclone backup download failed."
+
+                        echo "ERROR: Downloaded backup file not found: $RESTORE_FILE"
+
                     fi
 
-                    rm -rf /tmp/baihu-backup
+                else
+
+                    echo "ERROR: Rclone backup download failed."
 
                 fi
+
             fi
 
-        else
-            echo "ERROR: Cannot access remote backup folder."
-            echo "$OUTPUT"
+            rm -rf /app/backup_tmp
+
         fi
 
     else
-        echo "ERROR: Rclone configuration is empty or invalid."
+
+        case "$OUTPUT" in
+            *"directory not found"*)
+                echo "错误：文件夹不存在"
+                ;;
+            *)
+                echo "错误：$OUTPUT"
+                ;;
+        esac
+
     fi
 
 else
-    echo "No Rclone configuration found. Skipping restore."
+
+    echo "没有检测到Rclone配置信息"
+
 fi
 
 echo "Rclone restore process completed."
 
+# ==========================================
+# 7. Keep Baihu running
+# ==========================================
 
-
-# Keep Baihu running
 wait "$BAIHU_PID"
