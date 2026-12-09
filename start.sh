@@ -1,68 +1,131 @@
-
 #!/bin/sh
 
 echo "SERVER_PORT=$SERVER_PORT"
 
 # ==========================================
-# 1. Download Baihu
+# 1. Bootstrap curl and CA certificates
 # ==========================================
+
+echo "======================================"
+echo "Installing curl..."
+echo "======================================"
+
+mkdir -p "$HOME/.local/bin"
+
+ARCH=$(uname -m)
+
+if [ "$ARCH" != "x86_64" ]; then
+    echo "ERROR: Unsupported architecture: $ARCH"
+    exit 1
+fi
+
+# curl 本身尚未安装，使用 Node.js 下载一次
+# 同时下载 CA 证书包，供后续 curl 使用
 
 node <<'NODE'
 const https = require('https');
 const fs = require('fs');
+const { pipeline } = require('stream/promises');
 
-const url = 'https://github.com/engigu/baihu-panel/releases/download/v1.7.0/baihu-linux-amd64.tar.gz';
-const output = '/tmp/baihu.tar.gz';
-
-function download(url, redirects = 0) {
+async function download(url, output, redirects = 0) {
     if (redirects > 10) {
-        console.error('Too many redirects');
-        process.exit(1);
+        throw new Error('Too many redirects: ' + url);
     }
 
-    https.get(url, res => {
-        if ([301, 302, 303, 307, 308].includes(res.statusCode)) {
-            res.resume();
-            if (!res.headers.location) {
-                console.error('Redirect location missing');
-                process.exit(1);
+    await new Promise((resolve, reject) => {
+        const req = https.get(url, res => {
+            if ([301, 302, 303, 307, 308].includes(res.statusCode)) {
+                res.resume();
+
+                if (!res.headers.location) {
+                    reject(new Error('Redirect location missing'));
+                    return;
+                }
+
+                resolve(
+                    download(
+                        new URL(res.headers.location, url).href,
+                        output,
+                        redirects + 1
+                    )
+                );
+                return;
             }
-            return download(new URL(res.headers.location, url).href, redirects + 1);
-        }
 
-        if (res.statusCode !== 200) {
-            console.error('Download failed, HTTP:', res.statusCode);
-            res.resume();
-            process.exit(1);
-        }
+            if (res.statusCode !== 200) {
+                res.resume();
+                reject(new Error('HTTP ' + res.statusCode + ': ' + url));
+                return;
+            }
 
-        const file = fs.createWriteStream(output);
-        res.pipe(file);
-
-        file.on('finish', () => {
-            file.close(() => {
-                console.log('Baihu download completed.');
-            });
+            pipeline(res, fs.createWriteStream(output))
+                .then(resolve)
+                .catch(reject);
         });
 
-        file.on('error', err => {
-            console.error('File write error:', err);
-            process.exit(1);
-        });
-
-        res.on('error', err => {
-            console.error('Download error:', err);
-            process.exit(1);
-        });
-
-    }).on('error', err => {
-        console.error('HTTPS error:', err);
-        process.exit(1);
+        req.on('error', reject);
     });
 }
 
-download(url);
+(async () => {
+    await download(
+        'https://github.com/moparisthebest/static-curl/releases/latest/download/curl-amd64',
+        '/root/.local/bin/curl'
+    );
+
+    console.log('curl download completed.');
+
+    await download(
+        'https://curl.se/ca/cacert.pem',
+        '/tmp/cacert.pem'
+    );
+
+    if (!fs.readFileSync('/tmp/cacert.pem', 'utf8').includes('BEGIN CERTIFICATE')) {
+        throw new Error('Invalid CA certificate bundle');
+    }
+
+    console.log('CA certificate bundle downloaded.');
+})().catch(err => {
+    console.error('Bootstrap download failed:', err);
+    process.exit(1);
+});
 NODE
+
+if [ ! -s "$HOME/.local/bin/curl" ]; then
+    echo "ERROR: curl download failed"
+    exit 1
+fi
+
+if [ ! -s /tmp/cacert.pem ]; then
+    echo "ERROR: CA certificate download failed"
+    exit 1
+fi
+
+chmod +x "$HOME/.local/bin/curl"
+
+export PATH="$HOME/.local/bin:$PATH"
+
+# 配置 CA 证书
+export SSL_CERT_FILE=/tmp/cacert.pem
+export CURL_CA_BUNDLE=/tmp/cacert.pem
+
+echo "curl installed successfully."
+curl --version
+
+echo "CA certificates configured."
+
+# ==========================================
+# 2. Download Baihu
+# ==========================================
+
+echo "======================================"
+echo "Downloading Baihu..."
+echo "======================================"
+
+curl -fL --retry 3 \
+    --connect-timeout 30 \
+    -o /tmp/baihu.tar.gz \
+    "https://github.com/engigu/baihu-panel/releases/download/v1.7.0/baihu-linux-amd64.tar.gz"
 
 if [ ! -s /tmp/baihu.tar.gz ]; then
     echo "ERROR: Baihu download failed"
@@ -72,10 +135,17 @@ fi
 tar -xzf /tmp/baihu.tar.gz
 rm -f /tmp/baihu.tar.gz
 
+if [ ! -s baihu-linux-amd64 ]; then
+    echo "ERROR: Baihu binary not found"
+    exit 1
+fi
+
 chmod +x baihu-linux-amd64
 
+echo "Baihu download completed."
+
 # ==========================================
-# 2. Download and install Rclone
+# 3. Download and install Rclone
 # ==========================================
 
 echo "======================================"
@@ -85,59 +155,10 @@ echo "======================================"
 RCLONE_ZIP="/tmp/rclone.zip"
 RCLONE_DIR="/tmp/rclone-extract"
 
-node <<'NODE'
-const https = require('https');
-const fs = require('fs');
-
-const url = 'https://downloads.rclone.org/rclone-current-linux-amd64.zip';
-const output = '/tmp/rclone.zip';
-
-function download(url, redirects = 0) {
-    if (redirects > 10) {
-        console.error('Rclone: too many redirects');
-        process.exit(1);
-    }
-
-    https.get(url, res => {
-        if ([301, 302, 303, 307, 308].includes(res.statusCode)) {
-            res.resume();
-            if (!res.headers.location) {
-                console.error('Rclone: redirect location missing');
-                process.exit(1);
-            }
-            return download(new URL(res.headers.location, url).href, redirects + 1);
-        }
-
-        if (res.statusCode !== 200) {
-            console.error('Rclone download failed, HTTP:', res.statusCode);
-            res.resume();
-            process.exit(1);
-        }
-
-        const file = fs.createWriteStream(output);
-        res.pipe(file);
-
-        file.on('finish', () => {
-            file.close(() => console.log('Rclone download completed.'));
-        });
-
-        file.on('error', err => {
-            console.error('Rclone file write error:', err);
-            process.exit(1);
-        });
-
-        res.on('error', err => {
-            console.error('Rclone download error:', err);
-            process.exit(1);
-        });
-    }).on('error', err => {
-        console.error('Rclone HTTPS error:', err);
-        process.exit(1);
-    });
-}
-
-download(url);
-NODE
+curl -fL --retry 3 \
+    --connect-timeout 30 \
+    -o "$RCLONE_ZIP" \
+    "https://downloads.rclone.org/rclone-current-linux-amd64.zip"
 
 if [ ! -s "$RCLONE_ZIP" ]; then
     echo "ERROR: Rclone download failed"
@@ -146,7 +167,8 @@ fi
 
 mkdir -p "$RCLONE_DIR" "$HOME/.local/bin"
 
-# Extract Rclone using Node.js, without unzip
+# 使用 Node.js 解压 ZIP 内的 Rclone 二进制
+# 不依赖系统 unzip
 
 node <<'NODE'
 const fs = require('fs');
@@ -207,7 +229,6 @@ for (let i = 0; i < count; i++) {
             throw new Error('Unsupported ZIP compression: ' + method);
         }
 
-        fs.mkdirSync('/tmp/rclone-extract', { recursive: true });
         fs.writeFileSync(output, binary);
 
         extracted = true;
@@ -231,169 +252,36 @@ fi
 cp "$RCLONE_DIR/rclone" "$HOME/.local/bin/rclone"
 chmod +x "$HOME/.local/bin/rclone"
 
-export PATH="$HOME/.local/bin:$PATH"
-
 rm -rf "$RCLONE_ZIP" "$RCLONE_DIR"
 
 echo "Rclone installed successfully."
 rclone version
 
-
-
 # ==========================================
-# Download and install jq
+# 4. Download and install jq
 # ==========================================
 
 echo "======================================"
 echo "Downloading jq..."
 echo "======================================"
 
-mkdir -p "$HOME/.local/bin"
+curl -fL --retry 3 \
+    --connect-timeout 30 \
+    -o "$HOME/.local/bin/jq" \
+    "https://github.com/jqlang/jq/releases/latest/download/jq-linux-amd64"
 
-node <<'NODE'
-const https = require('https');
-const fs = require('fs');
-
-const url = 'https://github.com/jqlang/jq/releases/latest/download/jq-linux-amd64';
-const output = '/tmp/jq';
-
-function download(url, redirects = 0) {
-    if (redirects > 10) {
-        console.error('jq: too many redirects');
-        process.exit(1);
-    }
-
-    https.get(url, res => {
-        if ([301, 302, 303, 307, 308].includes(res.statusCode)) {
-            res.resume();
-            if (!res.headers.location) {
-                console.error('jq: redirect location missing');
-                process.exit(1);
-            }
-            return download(new URL(res.headers.location, url).href, redirects + 1);
-        }
-
-        if (res.statusCode !== 200) {
-            console.error('jq download failed, HTTP:', res.statusCode);
-            res.resume();
-            process.exit(1);
-        }
-
-        const file = fs.createWriteStream(output);
-        res.pipe(file);
-
-        file.on('finish', () => {
-            file.close(() => {
-                console.log('jq download completed.');
-            });
-        });
-
-        file.on('error', err => {
-            console.error('jq write error:', err);
-            process.exit(1);
-        });
-
-        res.on('error', err => {
-            console.error('jq download error:', err);
-            process.exit(1);
-        });
-    }).on('error', err => {
-        console.error('jq HTTPS error:', err);
-        process.exit(1);
-    });
-}
-
-download(url);
-NODE
-
-if [ ! -s /tmp/jq ]; then
+if [ ! -s "$HOME/.local/bin/jq" ]; then
     echo "ERROR: jq download failed"
     exit 1
 fi
 
-cp /tmp/jq "$HOME/.local/bin/jq"
 chmod +x "$HOME/.local/bin/jq"
-rm -f /tmp/jq
-
-export PATH="$HOME/.local/bin:$PATH"
 
 echo "jq installed successfully."
 jq --version
 
-
-
 # ==========================================
-# 3. Configure CA certificates for Koofr
-# ==========================================
-
-echo "Installing CA certificate bundle..."
-
-node <<'NODE'
-const https = require('https');
-const fs = require('fs');
-
-const url = 'https://curl.se/ca/cacert.pem';
-const output = '/tmp/cacert.pem';
-
-function download(url, redirects = 0) {
-    if (redirects > 10) {
-        console.error('Too many CA download redirects');
-        process.exit(1);
-    }
-
-    https.get(url, res => {
-        if ([301, 302, 303, 307, 308].includes(res.statusCode)) {
-            res.resume();
-            if (!res.headers.location) {
-                console.error('CA redirect location missing');
-                process.exit(1);
-            }
-            return download(new URL(res.headers.location, url).href, redirects + 1);
-        }
-
-        if (res.statusCode !== 200) {
-            console.error('CA download failed:', res.statusCode);
-            res.resume();
-            process.exit(1);
-        }
-
-        const file = fs.createWriteStream(output);
-        res.pipe(file);
-
-        file.on('finish', () => {
-            file.close(() => {
-                if (!fs.readFileSync(output, 'utf8').includes('BEGIN CERTIFICATE')) {
-                    console.error('Invalid CA certificate bundle');
-                    process.exit(1);
-                }
-                console.log('CA certificate bundle downloaded.');
-            });
-        });
-
-        file.on('error', err => {
-            console.error('CA file write error:', err);
-            process.exit(1);
-        });
-    }).on('error', err => {
-        console.error('CA HTTPS error:', err);
-        process.exit(1);
-    });
-}
-
-download(url);
-NODE
-
-if [ ! -s /tmp/cacert.pem ]; then
-    echo "ERROR: CA certificate download failed"
-    exit 1
-fi
-
-export SSL_CERT_FILE=/tmp/cacert.pem
-
-echo "CA certificates configured."
-
-# ==========================================
-# 4. Start Baihu
+# 5. Start Baihu
 # ==========================================
 
 export BH_SERVER_HOST=0.0.0.0
@@ -444,7 +332,7 @@ done
 sleep 2
 
 # ==========================================
-# 5. Extract initial admin password
+# 6. Extract initial admin password
 # ==========================================
 
 echo "Extracting initial admin password..."
@@ -564,7 +452,7 @@ req.end(data);
 fi
 
 # ==========================================
-# 6. Rclone configuration and restore
+# 7. Rclone configuration and restore
 # ==========================================
 
 echo "======================================"
@@ -690,7 +578,7 @@ fi
 echo "Rclone restore process completed."
 
 # ==========================================
-# 7. Keep Baihu running
+# 8. Keep Baihu running
 # ==========================================
 
 wait "$BAIHU_PID"
