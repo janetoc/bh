@@ -143,16 +143,100 @@ if [ ! -s "$RCLONE_ZIP" ]; then
     exit 1
 fi
 
-if ! command -v unzip >/dev/null 2>&1; then
-    echo "ERROR: unzip is not installed"
-    exit 1
-fi
 
 mkdir -p "$RCLONE_DIR" "$HOME/.local/bin"
 
-unzip -oq "$RCLONE_ZIP" -d "$RCLONE_DIR"
+# Extract Rclone using Node.js (no unzip required)
+node <<'NODE'
+const fs = require('fs');
+const zlib = require('zlib');
 
-RCLONE_BIN=$(find "$RCLONE_DIR" -type f -name rclone | head -n 1)
+const zip = fs.readFileSync('/tmp/rclone.zip');
+const output = '/tmp/rclone-extract/rclone';
+
+let eocd = -1;
+
+// Find ZIP End Of Central Directory
+for (let i = zip.length - 22; i >= Math.max(0, zip.length - 65557); i--) {
+    if (zip.readUInt32LE(i) === 0x06054b50) {
+        eocd = i;
+        break;
+    }
+}
+
+if (eocd < 0) {
+    throw new Error('Invalid ZIP: EOCD not found');
+}
+
+const count = zip.readUInt16LE(eocd + 10);
+let offset = zip.readUInt32LE(eocd + 16);
+let extracted = false;
+
+for (let i = 0; i < count; i++) {
+    if (zip.readUInt32LE(offset) !== 0x02014b50) {
+        throw new Error('Invalid ZIP central directory');
+    }
+
+    const method = zip.readUInt16LE(offset + 10);
+    const compressedSize = zip.readUInt32LE(offset + 20);
+    const nameLength = zip.readUInt16LE(offset + 28);
+    const extraLength = zip.readUInt16LE(offset + 30);
+    const commentLength = zip.readUInt16LE(offset + 32);
+    const localOffset = zip.readUInt32LE(offset + 42);
+
+    const name = zip.toString(
+        'utf8',
+        offset + 46,
+        offset + 46 + nameLength
+    );
+
+    if (name.endsWith('/rclone') || name === 'rclone') {
+        const localNameLength = zip.readUInt16LE(localOffset + 26);
+        const localExtraLength = zip.readUInt16LE(localOffset + 28);
+
+        const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+        const compressed = zip.subarray(dataStart, dataStart + compressedSize);
+
+        let binary;
+
+        if (method === 0) {
+            binary = compressed;
+        } else if (method === 8) {
+            binary = zlib.inflateRawSync(compressed);
+        } else {
+            throw new Error('Unsupported ZIP compression: ' + method);
+        }
+
+        fs.mkdirSync('/tmp/rclone-extract', { recursive: true });
+        fs.writeFileSync(output, binary);
+        extracted = true;
+        console.log('Rclone binary extracted successfully.');
+        break;
+    }
+
+    offset += 46 + nameLength + extraLength + commentLength;
+}
+
+if (!extracted) {
+    throw new Error('Rclone binary not found in ZIP');
+}
+NODE
+
+if [ ! -s "$RCLONE_DIR/rclone" ]; then
+    echo "ERROR: Rclone extraction failed"
+    exit 1
+fi
+
+cp "$RCLONE_DIR/rclone" "$HOME/.local/bin/rclone"
+chmod +x "$HOME/.local/bin/rclone"
+
+export PATH="$HOME/.local/bin:$PATH"
+
+rm -rf "$RCLONE_ZIP" "$RCLONE_DIR"
+
+echo "Rclone installed successfully."
+rclone version
+
 
 if [ -z "$RCLONE_BIN" ]; then
     echo "ERROR: Rclone binary not found"
